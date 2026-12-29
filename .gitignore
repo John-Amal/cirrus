@@ -27,3 +27,8 @@ release/
 runs/
 /serve/
 /serve/
+
+# Terraform state can contain account details
+.terraform/
+*.tfstate*
+*.tfvars

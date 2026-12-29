@@ -1,4 +1,4 @@
-"""Pull a subset of ERA5 into a local zarr store.
+"""Pull a subset of ERA5 into a zarr store, on local disk or S3.
 
 The source is WeatherBench 2's ERA5, already regridded to 64x32 (5.625 deg)
 and 6-hourly with first-order conservative regridding. Using a regridding
@@ -14,6 +14,12 @@ Design choices worth knowing:
   variable intersection later.
 - **Year by year, resumable.** Each year is downloaded and appended
   separately. If the process dies at 1997, rerunning continues from 1997.
+- **Commit marker.** An append touches many objects and is not atomic, so
+  the arrays on disk can disagree after a crash. A root attribute records how
+  many steps are known to be complete; a rerun cuts everything back to it
+  before continuing. It assumes one writer per store.
+- **Local path or URL.** ``output`` may be ``s3://bucket/key.zarr``.
+  Credentials come from the environment, never from the spec.
 - **Canonical layout.** Latitude is sorted ascending and dimensions ordered
   (time, level, latitude, longitude) regardless of how the source stores
   them, so nothing downstream has to care.
@@ -25,10 +31,12 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, cast
 
+import fsspec
 import numpy as np
 import xarray as xr
+import zarr
 
 from cirrus.config import read_yaml_mapping
 from cirrus.data.splits import check_date
@@ -41,15 +49,19 @@ WB2_ERA5_64X32 = (
 # Zarr format 2: what WeatherBench uses, with consolidated metadata, and
 # readable by every tool in the stack. Format 3 is newer but its consolidated
 # metadata is not yet standardised.
-ZARR_FORMAT = 2
+ZARR_FORMAT: Literal[2] = 2
 
 # Every array in a cirrus store has its dims in this order (skipping any it
 # lacks). Downstream code relies on it, and check_layout() verifies it.
 CANONICAL_ORDER = ("time", "level", "latitude", "longitude")
 
-# One day of 6-hourly steps. Every year holds a whole number of days, so
-# year-sized appends always align with chunk boundaries.
+# Default: one day of 6-hourly steps, which suits random access to single
+# samples from local disk. It makes very small objects, so stores on S3
+# usually want a larger ``time_chunk``; see scripts/benchmark_chunks.py.
 TIME_CHUNK = 4
+
+# Root attribute: number of leading timesteps known to be completely written.
+COMMIT_ATTR = "cirrus_committed_steps"
 
 
 @dataclass(frozen=True)
@@ -64,6 +76,7 @@ class IngestSpec:
     upper_variables: tuple[str, ...] = ()
     levels: tuple[int, ...] = ()
     static_variables: tuple[str, ...] = ()
+    time_chunk: int = TIME_CHUNK
 
     def __post_init__(self) -> None:
         """Reject malformed specs before anything touches the network."""
@@ -73,6 +86,8 @@ class IngestSpec:
             raise ValueError(f"start {self.start} is after end {self.end}")
         if self.upper_variables and not self.levels:
             raise ValueError("upper_variables given but no levels")
+        if self.time_chunk < 1:
+            raise ValueError(f"time_chunk must be at least 1, got {self.time_chunk}")
 
     @classmethod
     def from_yaml(cls, path: str | Path) -> IngestSpec:
@@ -232,21 +247,74 @@ def describe(ds: xr.Dataset, spec: IngestSpec) -> str:
     )
 
 
-def _last_written(output: Path) -> np.datetime64 | None:
-    """Most recent timestep already on disk, or None for a fresh store."""
-    if not output.exists():
+def _store_exists(output: str) -> bool:
+    """Whether a zarr group is present at a local path or URL."""
+    fs, path = fsspec.core.url_to_fs(output)
+    fs.invalidate_cache()  # another process may have written since we looked
+    return bool(fs.exists(f"{path}/.zgroup"))
+
+
+def _commit(output: str, steps: int) -> None:
+    """Record that the first ``steps`` timesteps are completely written."""
+    group = zarr.open_group(output, mode="r+", use_consolidated=False)
+    group.attrs[COMMIT_ATTR] = steps
+    zarr.consolidate_metadata(output, zarr_format=ZARR_FORMAT)
+
+
+def _dims(array: zarr.Array[Any]) -> list[str]:
+    """Dimension names, as xarray records them in a format 2 store."""
+    return cast("list[str]", array.attrs.get("_ARRAY_DIMENSIONS", []))
+
+
+def _recover(output: str, log: Callable[[str], None]) -> np.datetime64 | None:
+    """Cut a store back to its last commit and return its last timestep.
+
+    Returns None when there is nothing worth keeping, in which case the
+    caller starts the store again.
+    """
+    if not _store_exists(output):
         return None
+    # Consolidated metadata is written last, so after a crash it still shows
+    # the old shapes. Read what is really there.
+    group = zarr.open_group(output, mode="r+", use_consolidated=False)
+    timed = {name: array for name, array in group.arrays() if "time" in _dims(array)}
+    lengths = {name: array.shape[0] for name, array in timed.items()}
+
+    marker = group.attrs.get(COMMIT_ATTR)
+    if marker is None:
+        # Written before the marker existed. Equal lengths are the best
+        # evidence available; anything else cannot be repaired safely.
+        if "time" not in lengths or len(set(lengths.values())) != 1:
+            raise ValueError(
+                f"{output} has no commit marker and its arrays disagree on "
+                f"length ({lengths}); delete it and ingest again"
+            )
+        committed = lengths["time"]
+    else:
+        committed = cast(int, marker)
+
+    if committed == 0:
+        log("previous run died during its first write: starting again")
+        return None
+    if any(n != committed for n in lengths.values()):
+        log(f"previous run died mid-write: cutting back to {committed} steps")
+        for array in timed.values():
+            array.resize((committed, *array.shape[1:]))
+        zarr.consolidate_metadata(output, zarr_format=ZARR_FORMAT)
+
     existing = xr.open_zarr(output, chunks=None)
     last: np.datetime64 = existing["time"].values[-1]
     return last
 
 
-def _encoding(ds: xr.Dataset, static: list[str]) -> dict[str, dict[str, Any]]:
-    """Chunk layout for the first write: one day per chunk, full grid."""
+def _encoding(
+    ds: xr.Dataset, static: list[str], time_chunk: int
+) -> dict[str, dict[str, Any]]:
+    """Chunk layout for the first write: ``time_chunk`` steps, full grid."""
     encoding: dict[str, dict[str, Any]] = {}
     for name in ds.data_vars:
         shape = ds[name].shape
-        chunks = shape if name in static else (TIME_CHUNK, *shape[1:])
+        chunks = shape if name in static else (time_chunk, *shape[1:])
         encoding[str(name)] = {"chunks": chunks}
     return encoding
 
@@ -256,7 +324,7 @@ def ingest(
     *,
     source: xr.Dataset | None = None,
     log: Callable[[str], None] = print,
-) -> Path:
+) -> str:
     """Download the spec'd subset to ``spec.output``, resuming if interrupted.
 
     Args:
@@ -265,14 +333,18 @@ def ingest(
         log: Where progress lines go.
 
     Returns:
-        Path to the local zarr store.
+        Path or URL of the zarr store.
 
     """
     ds = open_source(spec.source) if source is None else source
     check_available(ds, spec)
 
-    output = Path(spec.output)
-    last = _last_written(output)
+    output = spec.output
+    last = _recover(output, log)
+    started_store = last is not None
+    committed = 0
+    if started_store:
+        committed = xr.open_zarr(output, chunks=None).sizes["time"]
     if last is not None:
         log(f"resuming: store already holds data up to {str(last)[:16]}")
 
@@ -290,17 +362,22 @@ def ingest(
         started = time.perf_counter()
         chunk = chunk.load()  # this line is the actual download
 
-        if output.exists():
+        if started_store:
+            chunk.attrs = {COMMIT_ATTR: committed}
             chunk.to_zarr(output, mode="a", append_dim="time", zarr_format=ZARR_FORMAT)
         else:
             static = select_static(ds, spec).load()
             first = xr.merge([chunk, static])
+            first.attrs = {COMMIT_ATTR: 0}  # nothing is safe until this returns
             first.to_zarr(
                 output,
                 mode="w",
                 zarr_format=ZARR_FORMAT,
-                encoding=_encoding(first, list(spec.static_variables)),
+                encoding=_encoding(first, list(spec.static_variables), spec.time_chunk),
             )
+            started_store = True
+        committed += chunk.sizes["time"]
+        _commit(output, committed)
 
         megabytes = chunk.nbytes / 1e6
         seconds = time.perf_counter() - started

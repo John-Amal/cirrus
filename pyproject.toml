@@ -13,7 +13,7 @@ dependencies = [
     "numpy>=1.26",
     "pyyaml>=6.0",
     "xarray>=2024.6",
-    "zarr>=2.18",
+    "zarr>=3.0",
     "gcsfs>=2024.6",  # anonymous reads from public Google Cloud buckets
     "matplotlib>=3.8",  # diagnostics and README figures
     "scipy>=1.11",  # generalised Pareto fitting
@@ -21,6 +21,7 @@ dependencies = [
 
 [project.optional-dependencies]
 hub = ["huggingface_hub>=0.24"]  # only needed to publish the checkpoint
+aws = ["s3fs>=2024.6"]  # read and write stores on S3
 serve = ["onnx>=1.16", "onnxruntime>=1.18", "onnxscript>=0.1", "fastapi>=0.110", "uvicorn>=0.29"]
 dev = [
     "pytest>=8.0",
@@ -28,6 +29,8 @@ dev = [
     "mypy>=1.11",
     "pre-commit>=3.8",
     "types-PyYAML",
+    "s3fs>=2024.6",
+    "moto[server]>=5.0",  # a local S3, so tests never touch AWS
     "scipy-stubs",  # real type checking of the GPD calls, not an Any hole
 ]
 
@@ -85,7 +88,7 @@ module = ["tests.*"]
 disallow_untyped_defs = false
 
 [[tool.mypy.overrides]]
-module = ["onnxruntime.*"]
+module = ["onnxruntime.*", "fsspec.*", "s3fs.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
