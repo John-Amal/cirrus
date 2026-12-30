@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 from cirrus.config import Config
@@ -42,13 +43,18 @@ def main(argv: list[str] | None = None) -> int:
     subparsers.add_parser("device", help="report the detected device")
 
     ingest_parser = subparsers.add_parser(
-        "ingest", help="download an ERA5 subset to a local zarr store"
+        "ingest", help="download an ERA5 subset to a zarr store (local or S3)"
     )
     ingest_parser.add_argument(
         "--config",
         type=Path,
         default=Path("configs/data/era5_5625.yaml"),
         help="path to the ingest spec",
+    )
+    ingest_parser.add_argument(
+        "--output",
+        default=None,
+        help="override the spec's output, e.g. s3://my-bucket/era5.zarr",
     )
     ingest_parser.add_argument(
         "--dry-run",
@@ -227,6 +233,8 @@ def main(argv: list[str] | None = None) -> int:
 
         try:
             spec = IngestSpec.from_yaml(args.config)
+            if args.output is not None:
+                spec = replace(spec, output=args.output)
             source = open_source(spec.source)
             check_available(source, spec)
         except ValueError as err:
@@ -440,8 +448,6 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "thresholds":
-        from dataclasses import replace
-
         from cirrus.data.ingest import IngestSpec
         from cirrus.data.splits import Splits
         from cirrus.data.thresholds import ThresholdSpec, compute_thresholds
@@ -478,8 +484,6 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "pretrain":
-        from dataclasses import replace
-
         from cirrus.models.mae import MaeSpec
         from cirrus.models.vit import BackboneSpec
         from cirrus.train.pretrain import PretrainSpec, pretrain
